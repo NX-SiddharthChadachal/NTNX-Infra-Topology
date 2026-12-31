@@ -29,7 +29,6 @@ func NewClient(host, username, password string, insecure bool, timeout time.Dura
 	apiClient.ConnectTimeout = timeout
 	apiClient.Scheme = "https"
 	apiClient.Debug = false
-	apiClient.LoggerFile = "ntnx-topo.log"
 
 	return &Client{
 		clustersAPI: sdkapi.NewClustersApi(apiClient),

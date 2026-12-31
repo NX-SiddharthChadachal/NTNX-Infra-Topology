@@ -14,6 +14,7 @@ import (
 	v2client "github.com/nutanix/ntnx-topo/internal/api/v2"
 	v3client "github.com/nutanix/ntnx-topo/internal/api/v3"
 	v4client "github.com/nutanix/ntnx-topo/internal/api/v4"
+	"github.com/nutanix/ntnx-topo/internal/cache"
 	"github.com/nutanix/ntnx-topo/internal/config"
 	"github.com/nutanix/ntnx-topo/internal/model"
 )
@@ -70,9 +71,32 @@ type Fetcher struct {
 	// configured credentials without the user typing them first.
 	configured map[string]bool
 
-	UpdateCh  chan model.StateSnapshot
-	refreshCh chan struct{}
-	state     *model.AppState
+	// cacheSet is the user's cache settings, guarded by credMu like the other
+	// live-updated settings. cacheSeeded records that the on-disk config rows
+	// have been folded into configs already.
+	cacheSet    cache.Settings
+	cacheSeeded bool
+
+	configMu sync.Mutex
+	configs  map[string][]model.ConfigField
+
+	// cacheWrites tracks the background reconcile writes.
+	cacheWrites sync.WaitGroup
+
+	// reportWrites tracks the background report generation and download jobs.
+	reportWrites sync.WaitGroup
+
+	// dcMu guards the datacenter view flag and the per-PC switch-graph cache.
+	// The graph is built once per PC (only while the datacenter view is shown)
+	// and reused on every later poll and repaint.
+	dcMu           sync.Mutex
+	dcView         bool
+	pcSwitchGraphs map[string]pcSwitchGraph
+
+	UpdateCh   chan model.StateSnapshot
+	refreshCh  chan struct{}
+	settingsCh chan struct{}
+	state      *model.AppState
 }
 
 func New(cfg *config.Config, updateCh chan model.StateSnapshot) *Fetcher {
@@ -84,7 +108,9 @@ func New(cfg *config.Config, updateCh chan model.StateSnapshot) *Fetcher {
 		auth:       map[string]authState{},
 		UpdateCh:   updateCh,
 		refreshCh:  make(chan struct{}, 1),
+		settingsCh: make(chan struct{}, 1),
 		state:      model.NewAppState(),
+		cacheSet:   cache.Settings{Enabled: false, IntervalSeconds: cache.DefaultIntervalSeconds},
 	}
 
 	for _, ep := range cfg.PCEndpoints() {
@@ -170,6 +196,57 @@ func (f *Fetcher) SetHostLogin(entityID, ip, user, pass string) {
 	}
 	f.credMu.Unlock()
 	f.ManualRefresh()
+}
+
+// SetCacheSettings stores the user's cache settings and wakes the poll loop so
+// the ticker picks up the new interval. Mirrors SetHostLogin: the value lives
+// under credMu, then the loop is signalled.
+//
+// Switching the cache on is the only thing that creates the cache directory.
+func (f *Fetcher) SetCacheSettings(s cache.Settings) {
+	if s.IntervalSeconds <= 0 {
+		s.IntervalSeconds = cache.DefaultIntervalSeconds
+	}
+	f.credMu.Lock()
+	same := f.cacheSet == s
+	f.cacheSet = s
+	f.credMu.Unlock()
+	if same {
+		return
+	}
+	if s.Enabled {
+		if err := cache.EnsureDir(cache.BaseDir); err != nil {
+			slog.Error("cache directory unavailable", "dir", cache.BaseDir, "error", err)
+		}
+	} else {
+		f.state.SetCacheStatus(model.CacheOff, time.Time{})
+		f.publish()
+	}
+	select {
+	case f.settingsCh <- struct{}{}:
+	default:
+	}
+}
+
+// cacheSettings returns the current cache settings by value.
+func (f *Fetcher) cacheSettings() cache.Settings {
+	f.credMu.Lock()
+	defer f.credMu.Unlock()
+	return f.cacheSet
+}
+
+// pollInterval is how long the loop waits between cycles: the user's cache
+// interval when the cache is on, else the configured poll interval.
+func (f *Fetcher) pollInterval() time.Duration {
+	s := f.cacheSettings()
+	if !s.Enabled {
+		return f.ticker
+	}
+	d := time.Duration(s.IntervalSeconds) * time.Second
+	if d <= 0 {
+		return f.ticker
+	}
+	return d
 }
 
 func (f *Fetcher) credsFor(host string) (user, pass string, ok bool) {
@@ -287,7 +364,28 @@ func IsAuthErr(err error) bool {
 }
 
 // FetchEntityConfig loads Config-pane fields for a clicked topology node.
+//
+// While the cache is on, cluster, PC and physical-switch rows are served from
+// the cache when they are there and recorded when they are not. With the cache
+// off this is a straight call through to the API, exactly as before.
 func (f *Fetcher) FetchEntityConfig(ref model.EntityRef, inv model.Inventory, cluster model.Cluster) ([]model.ConfigField, error) {
+	enabled := f.cacheSettings().Enabled && cacheableConfig(ref.Kind)
+	if !enabled {
+		return f.fetchEntityConfigLive(ref, inv, cluster)
+	}
+	key := configKey(ref)
+	if fields, ok := f.cachedConfig(key); ok {
+		return fields, nil
+	}
+	fields, err := f.fetchEntityConfigLive(ref, inv, cluster)
+	if err == nil {
+		f.putConfig(key, fields)
+	}
+	return fields, err
+}
+
+// fetchEntityConfigLive always calls the API.
+func (f *Fetcher) fetchEntityConfigLive(ref model.EntityRef, inv model.Inventory, cluster model.Cluster) ([]model.ConfigField, error) {
 	fallback := entityFallback(ref)
 	src := f.sourceForEntity(ref, inv)
 	if src == nil {
@@ -320,6 +418,15 @@ func (f *Fetcher) FetchEntityConfig(ref model.EntityRef, inv model.Inventory, cl
 				return fallback, getErr
 			}
 			return fallback, fmt.Errorf("cluster GET failed")
+		}
+		// Append the v3-only cluster attributes (features, RF, encryption, NCC,
+		// NTP, SMTP, DNS, timezone) even when v4 supplied the base rows.
+		if src.v3 != nil {
+			if ent, err := src.v3.GetCluster(ref.ID); err == nil {
+				fields = appendUniqueFields(fields, v3client.ClusterExtraFields(*ent)...)
+			} else {
+				slog.Debug("v3 GetCluster for extra fields failed", "id", ref.ID, "error", err)
+			}
 		}
 		if ref.Kind == model.EntityPC {
 			fields = f.appendPCProducts(src, ref, fields)
@@ -458,6 +565,22 @@ func (f *Fetcher) appendPCProducts(src *pcSource, ref model.EntityRef, fields []
 	return fields
 }
 
+// appendUniqueFields adds extras to fields, skipping any whose Key is already
+// present so a v3-primary path that already produced a row is not duplicated.
+func appendUniqueFields(fields []model.ConfigField, extras ...model.ConfigField) []model.ConfigField {
+	seen := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		seen[f.Key] = true
+	}
+	for _, e := range extras {
+		if !seen[e.Key] {
+			fields = append(fields, e)
+			seen[e.Key] = true
+		}
+	}
+	return fields
+}
+
 func entityFallback(ref model.EntityRef) []model.ConfigField {
 	var out []model.ConfigField
 	add := func(k, v string) {
@@ -486,7 +609,7 @@ func (f *Fetcher) ManualRefresh() {
 func (f *Fetcher) Start(ctx context.Context) {
 	f.fetchAndPublish()
 
-	tick := time.NewTicker(f.ticker)
+	tick := time.NewTicker(f.pollInterval())
 	defer tick.Stop()
 
 	for {
@@ -497,6 +620,8 @@ func (f *Fetcher) Start(ctx context.Context) {
 			f.fetchAndPublish()
 		case <-f.refreshCh:
 			f.fetchAndPublish()
+		case <-f.settingsCh:
+			tick.Reset(f.pollInterval())
 		}
 	}
 }
@@ -516,6 +641,11 @@ func (f *Fetcher) fetchAndPublish() {
 	}
 	f.state.SetMeta(apiVersion, latency, errs)
 	f.publish()
+
+	// The API has already run and the fresh data is on screen. Only now does
+	// the cache get a say, so a PC that was never in yesterday's file is still
+	// discovered normally.
+	f.reconcileCache()
 }
 
 func (f *Fetcher) fetchAll() (model.Inventory, *model.Cluster, string, []string) {
@@ -535,7 +665,7 @@ func (f *Fetcher) fetchAll() (model.Inventory, *model.Cluster, string, []string)
 			pc, ver, err = f.fetchPCInventory(src)
 		}
 		if err != nil {
-			slog.Warn("inventory failed", "host", src.host, "error", err)
+			slog.Error("inventory failed", "host", src.host, "error", err)
 			errs = append(errs, src.host+": "+err.Error())
 			reach, creds, msg := classifyRemoteErr(err)
 			pc = model.PCNode{
@@ -635,7 +765,7 @@ func (f *Fetcher) fetchAll() (model.Inventory, *model.Cluster, string, []string)
 			topo, err = f.pe.FetchTopology()
 		}
 		if err != nil {
-			slog.Warn("v2 PE inventory failed", "error", err)
+			slog.Error("v2 PE inventory failed", "error", err)
 			errs = append(errs, "pe: "+err.Error())
 			reach, creds, msg := classifyRemoteErr(err)
 			inv.PEs = append(inv.PEs, model.PENode{
@@ -749,7 +879,7 @@ func (f *Fetcher) discoverRemoteAZ(az v3client.AvailabilityZone, ip, user, pass 
 			item.Status = model.StatusDown
 		}
 		*errs = append(*errs, ip+": "+err.Error())
-		slog.Warn("remote AZ inventory failed", "az", name, "ip", ip, "regStatus", reg.ConnectivityStatus, "regType", reg.ClusterType, "error", err)
+		slog.Error("remote AZ inventory failed", "az", name, "ip", ip, "regStatus", reg.ConnectivityStatus, "regType", reg.ClusterType, "error", err)
 		return model.PCNode{InventoryItem: item}
 	}
 	pc.IP = ip
@@ -884,16 +1014,125 @@ func azReportedDown(az v3client.AvailabilityZone, reg prism.Registration) bool {
 	return false
 }
 
+// pcSwitchGraph is the cached bipartite graph for one PC's datacenter view: the
+// unique physical-switch nodes its PE clusters connect to, and the PE->switch
+// edges. Built once per PC and reused across polls and repaints.
+type pcSwitchGraph struct {
+	switches []model.Node
+	edges    []model.Edge
+}
+
+// SetDatacenterView records whether the datacenter view is active, so the PC
+// topology build only pays for per-PE switch discovery when it is shown.
+func (f *Fetcher) SetDatacenterView(on bool) {
+	f.dcMu.Lock()
+	f.dcView = on
+	f.dcMu.Unlock()
+}
+
+// attachPCSwitchGraph adds the PC's physical-switch nodes and PE->switch edges
+// to topo. It builds the graph the first time the datacenter view asks for a
+// reachable PC, then serves the cached copy on every later call.
+func (f *Fetcher) attachPCSwitchGraph(topo *model.Cluster, pc model.PCNode) {
+	if topo == nil {
+		return
+	}
+	f.dcMu.Lock()
+	on := f.dcView
+	g, cached := f.pcSwitchGraphs[pc.ID]
+	f.dcMu.Unlock()
+
+	if !cached {
+		if !on || !pc.Reachable || !pc.CredsOK {
+			return
+		}
+		g = f.buildPCSwitchGraph(pc)
+		f.dcMu.Lock()
+		if f.pcSwitchGraphs == nil {
+			f.pcSwitchGraphs = map[string]pcSwitchGraph{}
+		}
+		f.pcSwitchGraphs[pc.ID] = g
+		f.dcMu.Unlock()
+	}
+
+	topo.Nodes = append(topo.Nodes, g.switches...)
+	topo.Connections = append(topo.Connections, g.edges...)
+}
+
+// buildPCSwitchGraph discovers each PE cluster's physical switches through the
+// PC's own client, deduping switches by name and PE->switch edges by pair.
+func (f *Fetcher) buildPCSwitchGraph(pc model.PCNode) pcSwitchGraph {
+	src := f.sourceByHost(pc.IP)
+	if src == nil {
+		return pcSwitchGraph{}
+	}
+	switchesByPE := map[string][]string{}
+	peOrder := make([]string, 0, len(pc.PEs))
+	for _, pe := range pc.PEs {
+		peOrder = append(peOrder, pe.ID)
+		var peTopo *model.Cluster
+		if src.v4 != nil {
+			if t, err := src.v4.FetchPETopology(pe.ID); err == nil {
+				peTopo = t
+			} else {
+				slog.Debug("datacenter: v4 PE switches failed", "pe", pe.ID, "error", err)
+			}
+		}
+		if peTopo == nil && src.v3 != nil {
+			if t, err := src.v3.FetchPETopology(pe.ID); err == nil {
+				peTopo = t
+			}
+		}
+		if peTopo == nil {
+			continue
+		}
+		for _, sw := range peTopo.Switches() {
+			switchesByPE[pe.ID] = append(switchesByPE[pe.ID], sw.Name)
+		}
+	}
+	return dedupeSwitchGraph(peOrder, switchesByPE)
+}
+
+// dedupeSwitchGraph builds the unique switch nodes and PE->switch edges from
+// each PE's switch names: one node per distinct switch name, one edge per
+// distinct PE/switch pair, both in first-seen order.
+func dedupeSwitchGraph(peOrder []string, switchesByPE map[string][]string) pcSwitchGraph {
+	var g pcSwitchGraph
+	seenSwitch := map[string]bool{}
+	seenEdge := map[string]bool{}
+	for _, peID := range peOrder {
+		for _, raw := range switchesByPE[peID] {
+			name := model.DisplaySwitch(raw)
+			id := "switch:" + name
+			if !seenSwitch[id] {
+				seenSwitch[id] = true
+				g.switches = append(g.switches, model.Node{
+					ID:     id,
+					Name:   name,
+					Status: model.StatusUp,
+					Role:   model.RoleTOR,
+					Switch: name,
+				})
+			}
+			ek := peID + "\x00" + id
+			if !seenEdge[ek] {
+				seenEdge[ek] = true
+				g.edges = append(g.edges, model.Edge{From: peID, To: id})
+			}
+		}
+	}
+	return g
+}
+
 func (f *Fetcher) fetchSelectedTopology(inv model.Inventory, selected string, errs *[]string, apiVersion *string) *model.Cluster {
 	if selected == "" {
 		return unknownTopology()
 	}
 
 	if pc, ok := inv.FindPC(selected); ok {
-		if !pc.Reachable || !pc.CredsOK {
-			return v4client.PCOverview(pc)
-		}
-		return v4client.PCOverview(pc)
+		topo := v4client.PCOverview(pc)
+		f.attachPCSwitchGraph(topo, pc)
+		return topo
 	}
 
 	pe, parentID, ok := inv.FindPE(selected)
@@ -904,6 +1143,7 @@ func (f *Fetcher) fetchSelectedTopology(inv model.Inventory, selected string, er
 	if f.pe != nil && (pe.ID == "pe-"+f.pe.Host() || pe.IP == f.pe.Host() || pe.Name == f.pe.Host()) {
 		topo, err := f.pe.FetchTopology()
 		if err != nil {
+			slog.Error("v2 PE topology failed", "cluster", pe.ID, "error", err)
 			*errs = append(*errs, "v2: "+err.Error())
 			return unknownTopology()
 		}
@@ -919,6 +1159,7 @@ func (f *Fetcher) fetchSelectedTopology(inv model.Inventory, selected string, er
 		if err == nil {
 			return topo
 		}
+		slog.Error("v2 PE topology failed", "cluster", pe.ID, "error", err)
 		*errs = append(*errs, "v2: "+err.Error())
 		return unknownTopology()
 	}
@@ -945,6 +1186,7 @@ func (f *Fetcher) fetchSelectedTopology(inv model.Inventory, selected string, er
 			}
 			return topo
 		}
+		slog.Error("v3 PE topology failed", "cluster", pe.ID, "error", err)
 		*errs = append(*errs, "v3: "+err.Error())
 	}
 	return unknownTopology()

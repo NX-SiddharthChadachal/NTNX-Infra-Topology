@@ -1,11 +1,12 @@
-# ntnx-topo Architecture Document — v2 (current)
+# Nutanix OneView Architecture Document — v2 (current)
 
 **Version:** v2, covering the three-pane dashboard (Inventory | Topology | Config), multi-PC
 inventory and the in-TUI login overlay.
 **Previous version:** [docs/ARCHITECTURE_v1.md](docs/ARCHITECTURE_v1.md) describes the old
 single-pane app and is kept only for history.
 **Companion docs:** [docs/DECISIONS.md](docs/DECISIONS.md) (why), [docs/CODEMAP.md](docs/CODEMAP.md)
-(one-line file index), [docs/TODO.md](docs/TODO.md) (confirmed bugs), [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md).
+(one-line file index), [docs/FEATURES.md](docs/FEATURES.md) (what shipped, in order),
+[docs/TODO.md](docs/TODO.md) (confirmed bugs), [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md).
 
 ## 1. Directory Structure
 
@@ -15,28 +16,41 @@ single-pane app and is kept only for history.
 │   └── app/
 │       └── main.go                 # Entrypoint — logging to file, config, ui.NewRoot
 ├── internal/
+│   ├── logging/
+│   │   ├── logging.go              # Daily + 20 MB rotation, .ERR copy, gzip, retention
+│   │   └── logging_test.go
 │   ├── config/
 │   │   └── config.go               # YAML + env + CLI flags; prism_centrals[]; NeedsWizard()
 │   ├── model/
 │   │   ├── topology.go             # Node, Edge, Cluster, Inventory forest, Racks(), EntityRef, ConfigField
 │   │   └── state.go                # Thread-safe AppState + copy-safe StateSnapshot
 │   ├── api/
-│   │   ├── client.go               # Shared BaseClient: HTTPS :9440, basic auth, JSON, APIError
+│   │   ├── client.go               # Shared BaseClient: HTTPS :9440, basic auth, DoJSON, DoRaw, APIError
 │   │   ├── probe.go                # HostFromURL, LooksLikeUUID, NormalizeHost, ProbeReachable
 │   │   ├── v2/
 │   │   │   ├── endpoints.go        # Prism Element v2 endpoint paths + response structs
 │   │   │   └── client.go           # v2 REST client: PE-only topology, optional host_nics
 │   │   ├── v3/
 │   │   │   ├── endpoints.go        # Prism Central v3 endpoint paths + response structs
-│   │   │   └── client.go           # v3 fallback: inventory, availability zones, cluster/host GET
+│   │   │   ├── client.go           # v3 fallback: inventory, availability zones, cluster/host GET
+│   │   │   ├── reports.go          # Report configs/instances, generate, task poll, download (PC only)
+│   │   │   └── reports_test.go     # Request shape, task states, string-or-array task_uuid
 │   │   ├── v4/
 │   │   │   ├── endpoints.go        # v4 API version constant
 │   │   │   └── client.go           # v4 SDK: ListInventory, FetchPETopology, GetClusterById, NICs
 │   │   └── prism/
 │   │       ├── client.go           # Domain-manager registrations + ENABLED products (v4.2→4.1→4.0→4.3)
 │   │       └── parse_test.go       # Flexible registration JSON (string-or-object status/type)
+│   ├── cache/
+│   │   ├── settings.go             # Settings{Enabled, IntervalSeconds}, BaseDir, 0700/0600 atomic writes
+│   │   ├── cache.go                # Payload, date-named Path, Load/Save, Reconcile, Prune
+│   │   └── cache_test.go           # Settings round-trip, bounds, no-write-when-unchanged, rollover, prune
 │   ├── fetcher/
-│   │   ├── fetcher.go              # Polling, per-PC fallback, AZ join, FetchEntityConfig, SetHostLogin
+│   │   ├── fetcher.go              # Polling, per-PC fallback, AZ join, FetchEntityConfig, SetHostLogin, SetCacheSettings
+│   │   ├── cache.go                # reconcileCache after publish; cached PC/PE/switch Config rows
+│   │   ├── cache_test.go           # Cache off leaves behaviour untouched; cache on drives the interval
+│   │   ├── reports.go              # Background generate/poll/download; reports/ at 0700/0600
+│   │   ├── reports_test.go         # Task path, instance-polling fallback, failure, untrusted names
 │   │   ├── audit_test.go           # Offline checks pinning confirmed bugs (KNOWN BUG ids)
 │   │   └── live_test.go            # Live cluster suite, gated on NTNX_TEST_PCS
 │   └── ui/
@@ -53,9 +67,14 @@ single-pane app and is kept only for history.
 │       ├── viewport.go             # Zoom steps, applyViewport, viewportTransform
 │       ├── config.go               # Config pane key/value renderer
 │       ├── reconnect.go            # Session-only IP/user/password overlay
+│       ├── settings.go             # S-key cache overlay: checkbox + refresh interval
+│       ├── reports.go              # R-key Reports overlay: definitions/generated tabs (PC/AZ only)
 │       ├── legend.go               # L-key command legend
-│       └── *_test.go               # pane, pcgraph, reconnect and headless driver tests
-├── docs/                           # AI_HANDOFF, DECISIONS, CODEMAP, TODO, SECURITY_REVIEW, ARCHITECTURE_v1
+│       └── *_test.go               # pane, pcgraph, reconnect, settings, reports and driver tests
+├── docs/                           # AI_HANDOFF, DECISIONS, CODEMAP, FEATURES, TODO, SECURITY_REVIEW, REPORTING, ARCHITECTURE_v1
+├── swaggers/swagger.json           # Nutanix Intentful API v3.1 spec, the source for the reports work
+├── cache/                          # Created only when the cache is switched on: settings.json + YYYY-MM-DD.json (0700)
+├── reports/                        # Created only when a report is saved: <name>-<date>.pdf|csv (0700)
 ├── config.yaml                     # Optional configuration file (not required; wizard covers it)
 ├── go.mod / go.sum                 # Go module definition
 ├── .gitignore
@@ -68,7 +87,11 @@ The project follows the standard Go project layout convention:
 
 - `cmd/` holds the executable entrypoint only -- no business logic.
 - `internal/` prevents external packages from importing internals.
-- Each sub-package has a single responsibility (config, model, api, fetcher, ui).
+- Each sub-package has a single responsibility (config, model, api, cache, fetcher, ui).
+- `cache/` depends only on `model`, never on `fetcher` or `ui`, so the on-disk format can be
+  tested in isolation and neither the fetcher nor the UI can grow a second copy of the file
+  layout. Both of them import it, which is also why the settings type lives there rather than in
+  `config`: `config` is the YAML-and-flags layer, and cache state deliberately stays out of it.
 - The API clients are versioned into `v2/`, `v3/`, `v4/` sub-packages because they
   have completely different wire protocols and response shapes. `prism/` sits alongside
   them because the domain-manager endpoints are versioned separately from clustermgmt
@@ -88,7 +111,7 @@ starts the fetcher once setup is complete.
 
 ```mermaid
 flowchart TD
-    main["cmd/app/main.go: logs to ntnx-topo.log, config.Load"] --> root["ui.RootModel (single tea program)"]
+    main["cmd/app/main.go: logs to logs/, config.Load"] --> root["ui.RootModel (single tea program)"]
     root -->|"no endpoints configured"| wizard["ui/setup.go wizard"]
     wizard -->|"endpoints entered"| root
     root --> dash["ui/tui.go TUIModel"]
@@ -126,11 +149,18 @@ poll landing mid-navigation cannot move the user. The UI tells the fetcher what 
 
 ### cmd/app/main.go
 
-The glue. Opens `ntnx-topo.log` and points `slog`, the SDK's logrus instance and
+The glue. Opens the rotating log in `logs/` (`internal/logging`) and points `slog`, logrus and
 `os.Stderr` at it (the v4 SDK logs every HTTP call, and on stderr that scrolled the TUI
 after each poll), loads config, then builds `ui.NewRoot(cfg)` and runs the single
 `tea.NewProgram`. Stderr is redirected only *after* config load so startup errors are
 still visible on the terminal.
+
+### internal/logging/logging.go
+
+The rotating log. `Write` starts a new file when the date changes or the 20 MB cap would be passed;
+errors are copied to a matching `.ERR`. `CaptureStderr` uses a pipe, because the v4 SDK keeps the
+`os.Stderr` it saw at startup and would otherwise stay on the first day's file. A background sweep
+gzips and deletes old files, matching only this package's own file names.
 
 ### internal/config/config.go
 
@@ -232,6 +262,36 @@ v4.0 and v4.3 on a 404, and parses registration JSON where `connectivityStatus` 
 `clusterType` may each be a bare string or an object. Registrations are what turn an AZ UUID
 into a reachable address.
 
+### internal/cache/settings.go and internal/cache/cache.go
+
+The on-disk cache, and the only package that knows its layout. It imports `model` and nothing
+else of ours.
+
+`settings.go` holds `Settings{Enabled bool, IntervalSeconds int}`, persisted as
+`cache/settings.json`. `Validate()` enforces `60 <= IntervalSeconds < 86400`, the defaults are
+`{false, 300}`, and `LoadSettingsIn` returns those defaults for a missing *or* unparseable file
+with a nil error — the cache is an optimisation, never a source of truth. It also owns the two
+things every write in the package goes through: `EnsureDir` (mode `0700`) and `writeFile`, which
+creates a temp file in the target directory, chmods it to `0600`, writes, closes and renames. So a
+file is never briefly world-readable and never observed half-written. `BaseDir` is a package
+variable defaulting to `cache` relative to the working directory, the same convention as
+`logs/`; tests point it at a `t.TempDir()`, and every function has an `…In(dir, …)` form
+that takes the directory explicitly.
+
+`cache.go` holds `Payload{Inventory, Topologies, Configs, Hosts, FetchedAt, UpdatedAt}` — what the
+frontend needs to draw, plus the on-demand Config rows, and **never a credential**. `Path(t)`
+formats `t` as `2006-01-02`, so the first write after midnight lands in a new file with no timer
+involved. `Reconcile(old, fresh)` compares section by section with `reflect.DeepEqual` and returns
+`(merged, changed)`; when `changed` is false the caller must not write at all, which is what makes
+a steady-state cycle cost zero disk I/O. `Topologies` and `Configs` are **merged, not replaced**,
+because only the selected cluster's topology is fetched per poll and only clicked nodes have
+Config rows; `Hosts` is compared as a set and merged to a union, so an added host is a change and a
+reordering is not. `Prune(dir, keepDays)` deletes payload files older than `DefaultKeepDays` = 30
+whole days, skipping anything whose name is not a date it would have written itself — which is how
+`settings.json` survives. A package-level `writeMu` serialises payload writes so two background
+reconciles cannot interleave. The reasoning behind each of these choices is in
+[docs/DECISIONS.md](docs/DECISIONS.md).
+
 ### internal/fetcher/fetcher.go
 
 The polling orchestrator. Runs in its own goroutine with a `time.Ticker` plus a `refreshCh`
@@ -261,6 +321,51 @@ entity, rebuilds the matching clients and triggers a refresh — nothing is writ
 source to use from the entity's parent PC. The clients no longer share an interface: the
 fetcher holds concrete `*v4.Client`, `*v3.Client`, `*prism.Client` and `*v2.Client` values.
 
+### internal/fetcher/cache.go
+
+Everything the fetcher does with the cache, kept out of `fetcher.go` so the polling path stays
+readable. `SetCacheSettings` and `pollInterval` live in `fetcher.go` beside the loop they affect:
+the settings are stored under `credMu` like every other live-updated setting, `settingsCh` wakes
+the loop, and `tick.Reset(f.pollInterval())` swaps the ticker between `cfg.PollInterval` (cache
+off) and the user's interval (cache on). Switching the cache on is the only thing that creates the
+cache directory.
+
+`reconcileCache()` is called at the very end of `fetchAndPublish`, **after** the fresh data has
+already been published. It returns immediately when the cache is off, so a disabled cache touches
+no files. Otherwise it loads the day's file, seeds the in-memory Config rows from it once per
+process (`seedConfigs`, so a restart serves cached rows without an API call), builds `freshPayload`
+from `AppState.Snapshot()` plus `configSnapshot()`, and calls `cache.Reconcile`. If nothing
+changed it sets `CacheFresh` and publishes — no write. If something changed it sets `CacheUpdating`,
+publishes, and does `cache.Save` in a goroutine tracked by a `sync.WaitGroup`, flipping to
+`CacheFresh` when the write lands. The UI never waits on disk, because what it is showing is the
+fresh data, not the file.
+
+The other half is config-row caching. `FetchEntityConfig` keeps its signature and delegates to a
+new unexported `fetchEntityConfigLive`; while the cache is on it serves `cacheableConfig` kinds —
+PC, PE and physical switch — from `f.configs` when present and records them when not. Host and CVM
+rows always hit the API, because they are the volatile ones. `configKey` includes the switch name,
+since a physical switch has no ID of its own.
+
+### internal/fetcher/reports.go
+
+Report generation, kept out of `fetcher.go` for the same reason the cache is. `ReportsSupported`
+and `reportClient` resolve a v3 client through `sourceByHost`, which is what makes the credential
+rules apply unchanged: a host we have no login of our own for is refused rather than borrowed for.
+`ListReportConfigs`, `ListReportInstances` and `DeleteReportInstance` are synchronous because the
+UI calls them from a `tea.Cmd`.
+
+`GenerateReport` and `DownloadReport` return immediately and work in a goroutine tracked by a
+`sync.WaitGroup`, pushing progress through `AppState.SetReportStatus` and publishing as they go.
+Prism takes tens of seconds to build a report, so doing it inline would freeze the dashboard.
+Generation then has two possible shapes, both implemented because Prism versions differ:
+`awaitTask` polls `/tasks/{uuid}` when the POST named a task, and `awaitInstance` polls the
+instance's `generation_status` when it did not. Either way the poll is a fixed 2 s capped at
+5 minutes, so a stuck task cannot leak the goroutine.
+
+Downloads are written by `writeReportFile` to `reports/` at `0700` on the directory and `0600` on
+the file, via temp-file-and-rename like the cache. `reportFileName` sanitizes the name, which
+comes from the API and is therefore untrusted.
+
 ### internal/ui/styles.go
 
 Defines all Lipgloss v2 styles as package-level variables: status colors (green, yellow, red,
@@ -274,7 +379,10 @@ with extra padding because a terminal cannot change font size.
 `RootModel` is the single Bubbletea program. If `cfg.NeedsWizard()` it drives `setupModel`
 until it reports done, copies the collected endpoints into the config, then calls `startDash`,
 which creates the update channel, starts `fetcher.Start` in a goroutine and builds `TUIModel`.
-It cancels the fetcher's context when the dashboard quits.
+It cancels the fetcher's context when the dashboard quits. `startDash` is also where the persisted
+cache settings are read (`cache.LoadSettings`) and handed to both the fetcher and the model, so the
+user's last choice survives a restart; a missing file yields the defaults, which leave the cache
+off.
 
 ### internal/ui/setup.go
 
@@ -288,16 +396,21 @@ Passwords are masked, fields are validated, and the collected endpoints exist on
 - `Init()` -- blocks on the update channel and starts a one-second tick so the footer's
   "last refresh" stays live
 - keys -- inventory navigation (`↑↓`/`kj`), collapse and expand (`←→`/`hl`), tab switching
-  (`1`/`2`/`b`/`d`/`tab`), zoom (`+`/`-`/`0`), pan (shift+arrows), `L` legend, `enter` to log
-  in to the selected host, `esc` to close the overlay, legend or Config, `r` refresh, `q` quit
+  (`1`/`2`/`b`/`d`/`tab`), zoom (`+`/`-`/`0`), pan (shift+arrows), `L` legend, `S` cache settings,
+  `enter` to log in to the selected host, `esc` to close the settings overlay, login overlay,
+  legend or Config in that precedence, `r` refresh, `q` quit
 - mouse -- `MouseClickMsg`, `MouseMotionMsg`, `MouseReleaseMsg` and `MouseWheelMsg`, covering
   hover highlighting, click-to-open-Config, canvas panning, wheel zoom, Config scrolling and
   two independent divider drags (`dragLeftSplit` for `splitRatio`, `dragConfigSplit` for
   `configRatio`)
 - the login overlay -- opened only by an explicit click, `enter`, or a Config 401/403; keyed to
   the entity ID so a poll cannot dismiss it; all mouse messages are swallowed while it is open
-- `View()` -- assembles the panes, overlays the legend and the login box, then hard-clips the
-  whole frame to the terminal with `clipFrame`
+- the settings overlay -- `S` opens it, all key and mouse messages are swallowed while it is open,
+  and submitting calls `applySettings`, which persists via `cache.SaveSettings` and pushes the
+  value to `fetcher.SetCacheSettings`. A failed write is logged rather than surfaced: the setting
+  still takes effect for the session, which beats refusing to close the box
+- `View()` -- assembles the panes, overlays the legend, the login box and the settings box, then
+  hard-clips the whole frame to the terminal with `clipFrame`
 
 ### internal/ui/split.go and viewport.go
 
@@ -317,7 +430,10 @@ art-cell coordinates and never needs to know what it is clicking.
 
 - `view.go` -- the PE topology (CVM, host, physical switch, hosts grouped by switch), the
   two-line Topology header with the basic and datacenter tabs, and the footer with API
-  version, refresh age, latency and the last error
+  version, refresh age, latency and the last error. `renderCacheStatus` appends the cache segment
+  to the metrics line — blue `updating the cache`, purple `cached info · 15:04:05`, or nothing at
+  all while the cache is off, so a disabled cache leaves the footer byte-for-byte as it was.
+  It reads `StateSnapshot.CacheState`, so `renderFooter`'s signature did not change
 - `pcgraph.go` -- the PC/AZ graph for the basic tab when a PC is selected. Layout is grouped by
   pairing, never by selection: each pairing component becomes a band of BFS columns under a
   `paired` caption, and PCs with no pairing sit in a `not paired` row. Edges attach to facing
@@ -326,7 +442,7 @@ art-cell coordinates and never needs to know what it is clicking.
 - `datacenter.go` -- one imaginary rack per physical switch, switch on top
 - `hits.go` -- hit rectangles, `artPiece` composition and hover boxes
 
-### internal/ui/inventory.go, config.go, reconnect.go, legend.go
+### internal/ui/inventory.go, config.go, reconnect.go, settings.go, legend.go
 
 `inventory.go` flattens the forest into rows. Every row is selectable, including unhealthy
 ones, because v4 PEs carry no address and an IP gate had made them unreachable to the cursor;
@@ -336,13 +452,41 @@ value columns so no line can exceed the pane width, and showing `credentials req
 of a raw v3 error body. `reconnect.go` is the session login overlay: address, username and
 password, each label joined to its input on one line at a fixed panel width, with the address
 prefilled from the entity's IP or parsed out of an AZ name such as `PC_10.0.0.1`.
-`legend.go` is the `L` command overlay.
+`settings.go` is the `S` cache overlay, modelled directly on `reconnect.go`: a checkbox for
+*use cached data* and, **only while that is on**, a digits-only refresh-interval input, both at the
+same pinned panel width. `space`, `left` and `right` toggle the checkbox, `enter` submits from any
+row, `esc` cancels, and an out-of-range interval sets an error line instead of closing. `enter`
+submits rather than toggling precisely because the interval row is hidden while the cache is off,
+which would otherwise leave a user turning the cache off with no key that closes and saves — see
+[docs/DECISIONS.md](docs/DECISIONS.md). `legend.go` is the `L` command overlay.
+
+### internal/ui/reports.go
+
+The `R` Reports overlay, and the only pane-level feature restricted by entity kind. Two tabs:
+report definitions and already-generated instances, switched with `tab`. `handleKey` returns a
+`reportsAction` rather than calling the API itself, so the side effect stays in `tui.go` where the
+fetcher lives — the same split as `reconnectModel`'s `(submitted, cancelled)`.
+
+`rowText` builds each list row as fixed-width **plain** cells and applies at most one style to the
+finished row. Doing it the other way around — style, then truncate — slices an ANSI escape in half,
+and `styleSelected` is reverse video, so a coloured child inside it would break the highlight
+anyway. The list is windowed to `reportsMaxRows` and always renders exactly that many lines, so the
+box does not change height between loading, empty and loaded.
+
+`openReports` in `tui.go` is the gate: it refuses anything that is not `model.KindPC`, then
+anything not logged in, unreachable or addressless, and finally anything the fetcher has no v3
+client for, putting the reason in the footer each time. Reporting is a Prism Central API, so a
+Prism Element row can never open it.
 
 ---
 
 ## 4. Concurrency Model
 
-There are exactly **two goroutines** at runtime:
+There are **two long-lived goroutines**, plus short-lived ones: a cache write whenever the
+reconcile finds something changed, and a report job whenever the user generates or downloads one.
+Both are tracked by their own `sync.WaitGroup` (`cacheWrites`, `reportWrites`) so tests can wait
+for them, and both report progress by setting state and calling `publish()` rather than touching
+the UI:
 
 ```
 ┌─────────────────────────┐          ┌─────────────────────────┐
@@ -366,6 +510,44 @@ There are exactly **two goroutines** at runtime:
 │  └───────────────────┘  │          │  └───────────────────┘  │
 └─────────────────────────┘          └─────────────────────────┘
 ```
+
+### The third goroutine: the cache reconcile write
+
+This is the only place in the program that writes files other than the log, and the only goroutine
+that is not one of the two above.
+
+```
+fetchAndPublish()  ──► publish fresh data (UI renders it immediately)
+        │
+        └─► reconcileCache()          [still on the fetcher goroutine]
+                 cache off?  ──► return, nothing touched, no directory created
+                 load cache/YYYY-MM-DD.json  (missing or corrupt == empty, not an error)
+                 cache.Reconcile(old, fresh)
+                   changed == false ──► SetCacheStatus(CacheFresh), publish, no write
+                   changed == true  ──► SetCacheStatus(CacheUpdating), publish
+                                        │
+                                        └─► go func() { cache.Save(merged)
+                                                        SetCacheStatus(CacheFresh)
+                                                        publish() }()
+```
+
+Three properties make this safe to bolt onto a loop that was previously write-free:
+
+- **It never blocks the fetcher or the UI.** The data being cached is already on screen, so there
+  is nothing to wait for. The fetcher goroutine returns to its `select` while the write is still in
+  flight, and the UI learns about the result the same way it learns about everything else — a
+  `StateSnapshot` on the channel.
+- **Writes cannot interleave.** A package-level `writeMu` in `internal/cache` serialises
+  `SaveFile`, and each write is a temp file plus a rename, so a reader never sees a partial file
+  even if a slow write overlaps the next cycle. `Fetcher.cacheWrites` is a `sync.WaitGroup` that
+  tracks them; `waitCacheWrites` exists for the tests, and the running dashboard never needs it.
+- **Status updates go through the same mutex as everything else.** `AppState.SetCacheStatus` takes
+  the `AppState` lock, so the background goroutine publishing `CacheFresh` is no different from the
+  fetcher publishing latency. `go test -race ./internal/...` covers it.
+
+Shutdown does not wait for an in-flight write. The worst case is a cache file that is one cycle
+behind, which the next run reconciles away — and a killed process leaves either the old file intact
+or the new one complete, never a mixture, because of the rename.
 
 ### Key Design Decisions
 
@@ -391,7 +573,11 @@ There are exactly **two goroutines** at runtime:
    non-blocking). The fetcher's select loop picks it up on the next iteration.
    `SetSelected` and `SetHostLogin` do the same thing, so moving the cursor or
    entering credentials produces an immediate out-of-cycle fetch rather than
-   waiting up to a full poll interval.
+   waiting up to a full poll interval. `SetCacheSettings` is the exception: it
+   signals a separate `settingsCh`, which only does `tick.Reset(f.pollInterval())`
+   and does **not** fetch. Changing the interval should retime the loop, not
+   trigger a poll. The ticker in the diagram above is `cfg.PollInterval` (5 s)
+   while the cache is off and the user's 60 s–24 h interval while it is on.
 
 7. **Selection is UI-owned** -- The cursor is `TUIModel.selectedID`, not a field on
    `StateSnapshot`. The fetcher is told about it (`SetSelected`) purely so it knows
@@ -466,13 +652,13 @@ Prism Element is configured on its own, with no PC.
 
 ```bash
 # Linux
-GOOS=linux GOARCH=amd64 go build -o ntnx-topo-linux ./cmd/app/
+GOOS=linux GOARCH=amd64 go build -o nutanix-oneview-linux ./cmd/app/
 
 # Windows
-GOOS=windows GOARCH=amd64 go build -o ntnx-topo.exe ./cmd/app/
+GOOS=windows GOARCH=amd64 go build -o nutanix-oneview.exe ./cmd/app/
 
 # Linux ARM (e.g., Raspberry Pi, ARM servers)
-GOOS=linux GOARCH=arm64 go build -o ntnx-topo-linux-arm64 ./cmd/app/
+GOOS=linux GOARCH=arm64 go build -o nutanix-oneview-linux-arm64 ./cmd/app/
 ```
 
 The only external dependency that could cause platform issues is the Nutanix Go SDK,
@@ -570,8 +756,28 @@ exposure is credential handling, and the two worst cases have been addressed: cr
 go only to hosts the operator configured or the user logged into, and TLS verification is an
 explicit `--verify-tls` choice with a footer warning while it is off. Still open: the default
 is unverified until a `--ca-cert` option exists, and `config.yaml` can hold a plaintext
-password that `.gitignore` does not cover.
+password with no permission check (it is at least covered by `.gitignore` now).
+
+**The tool is no longer strictly read-only.** Every call is a GET or a `/list` POST with exactly
+one exception: generating a report `POST`s to `/report_instances` on Prism Central. That is the
+entire write surface, it only fires on an explicit keypress against a selected PC or AZ, nothing
+on the poll path can trigger it, and it needs a Prism account with report permissions — a
+read-only account is refused by Prism for that one action and keeps working for everything else.
+Reviewed as finding 12.
+
+**What the program writes to disk.** Three things, and none is secret. Logs go to
+`logs/` as `0600` files, rotated daily and at 20 MB, gzipped after 2 full days and deleted after 30. The local cache —
+`cache/settings.json` and `cache/YYYY-MM-DD.json`, written only while the feature is switched on —
+holds IP addresses, hostnames, cluster and host UUIDs, switch names and Config rows: an
+infrastructure map, not credentials. `cache.Payload` has no credential field, and the package doc
+comment says so to stop one being added. Downloaded reports land in `reports/` and can be richer
+than the cache, since a report definition may cover capacity, performance and VM-level detail.
+Both the cache and `reports/` are owner-only from their first write (`0700`
+directory, `0600` files, temp-file-plus-rename so they are never briefly readable), and both
+directories are anchored in `.gitignore`. Report names come from the API and are sanitized before
+they reach a path.
 
 The full list of findings, with file references, impact and suggested fixes, is in
 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md). That document also records explicitly
-which attack classes do **not** apply, so the absence is on the record rather than assumed.
+which attack classes do **not** apply, so the absence is on the record rather than assumed. The
+reporting API itself is documented in [docs/REPORTING.md](docs/REPORTING.md).

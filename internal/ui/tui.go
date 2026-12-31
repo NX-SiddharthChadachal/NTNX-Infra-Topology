@@ -1,11 +1,14 @@
 package ui
 
 import (
+	"log/slog"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	lipgloss "charm.land/lipgloss/v2"
+	v3client "github.com/nutanix/ntnx-topo/internal/api/v3"
+	"github.com/nutanix/ntnx-topo/internal/cache"
 	"github.com/nutanix/ntnx-topo/internal/fetcher"
 	"github.com/nutanix/ntnx-topo/internal/model"
 )
@@ -63,6 +66,11 @@ type TUIModel struct {
 
 	reconnect *reconnectModel
 
+	settings      *settingsModel
+	cacheSettings cache.Settings
+
+	reports *reportsModel
+
 	canvasDown    bool
 	canvasDragged bool
 	canvasHit     Hit
@@ -79,6 +87,8 @@ func NewTUIModel(f *fetcher.Fetcher) TUIModel {
 		splitRatio:  defaultSplitRatio,
 		configRatio: defaultConfigRatio,
 		zoom:        1,
+
+		cacheSettings: cache.DefaultSettings(),
 	}
 }
 
@@ -106,6 +116,12 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 
 	case tea.KeyPressMsg:
+		if m.reports != nil {
+			return m.handleReportsKey(msg)
+		}
+		if m.settings != nil {
+			return m.handleSettingsKey(msg)
+		}
 		if m.reconnect != nil {
 			return m.handleReconnectKey(msg)
 		}
@@ -131,10 +147,23 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "L", "shift+l":
 			m.showLegend = !m.showLegend
 			return m, nil
+		case "S", "shift+s":
+			m.openSettings()
+			return m, nil
+		case "R", "shift+r":
+			return m, m.openReports()
 		case "enter":
 			m.openReconnectForSelected()
 			return m, nil
 		case "esc", "escape":
+			if m.reports != nil {
+				m.closeReports()
+				return m, nil
+			}
+			if m.settings != nil {
+				m.closeSettings()
+				return m, nil
+			}
 			if m.showLegend {
 				m.showLegend = false
 				return m, nil
@@ -180,7 +209,34 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseClickMsg:
-		if m.reconnect != nil {
+		if m.reports != nil {
+			mouse := msg.Mouse()
+			if mouse.Button == tea.MouseLeft {
+				box := m.reports.renderWidth(m.width - 2)
+				bw, bh := lipgloss.Width(box), lipgloss.Height(box)
+				ox := (m.width - bw) / 2
+				if ox < 0 {
+					ox = 0
+				}
+				footerH := lipgloss.Height(renderFooter(m.state, m.width, m.insecureTLS))
+				if footerH < 1 {
+					footerH = footerReserve
+				}
+				bodyH := m.height - footerH
+				if bodyH < 6 {
+					bodyH = 6
+				}
+				oy := (bodyH - bh) / 2
+				if oy < 0 {
+					oy = 0
+				}
+				if m.reports.hitNameBox(mouse.X-ox, mouse.Y-oy, bw) {
+					m.reports.editingName = true
+				}
+			}
+			return m, nil
+		}
+		if m.reconnect != nil || m.settings != nil {
 			return m, nil
 		}
 		mouse := msg.Mouse()
@@ -202,12 +258,17 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.panOriginY = m.panY
 				cx, cy := m.canvasXY(mouse.X, mouse.Y, leftW)
 				m.canvasHit, m.canvasHitOK = hitAt(m.currentHits(leftW, topoW), cx, cy)
+			} else if row, ok := m.hitInventoryRow(mouse.X, mouse.Y, leftW, m.bodyHeight()); ok {
+				m.selectedID = row.ID
+				m.fetcher.SetSelected(row.ID)
+				h := Hit{ID: row.ID, Kind: string(row.Kind), ClusterID: row.ID, Name: row.Name, IP: row.IP}
+				return m.openConfig(h)
 			}
 			_ = cfgW
 		}
 
 	case tea.MouseMotionMsg:
-		if m.reconnect != nil {
+		if m.reconnect != nil || m.settings != nil || m.reports != nil {
 			return m, nil
 		}
 		mx, my := msg.Mouse().X, msg.Mouse().Y
@@ -258,7 +319,7 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseReleaseMsg:
-		if m.reconnect != nil {
+		if m.reconnect != nil || m.settings != nil || m.reports != nil {
 			return m, nil
 		}
 		wasDown := m.canvasDown
@@ -279,7 +340,7 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.MouseWheelMsg:
-		if m.reconnect != nil {
+		if m.reconnect != nil || m.settings != nil || m.reports != nil {
 			return m, nil
 		}
 		leftW, topoW, cfgW := layoutPanes(m.width, m.splitRatio, m.configRatio, m.configOpen)
@@ -320,6 +381,18 @@ func (m TUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.listOffset < len(rows)-1 {
 					m.listOffset++
 				}
+			}
+		}
+
+	case reportsLoadedMsg:
+		// Drop a late reply for a Prism Central the user has already left.
+		if m.reports != nil && m.reports.host == msg.Host {
+			m.reports.loading = false
+			m.reports.configs = msg.Configs
+			m.reports.instances = msg.Instances
+			m.reports.err = msg.Err
+			if m.reports.cursor >= m.reports.rowCount() {
+				m.reports.cursor = 0
 			}
 		}
 
@@ -423,6 +496,18 @@ func (m *TUIModel) setVisMode(mode visMode) {
 	m.visMode = mode
 	m.resetPan()
 	m.closeConfig()
+
+	// The datacenter view of a PC/AZ draws each cluster's physical switches,
+	// which the fetcher only discovers while that view is active. Signal it and
+	// trigger a prompt build; leaving the view turns the extra work back off.
+	if mode == visDatacenter {
+		m.fetcher.SetDatacenterView(true)
+		if m.state.Cluster.Kind == model.KindPC {
+			m.fetcher.ManualRefresh()
+		}
+	} else {
+		m.fetcher.SetDatacenterView(false)
+	}
 }
 
 func (m *TUIModel) resetPan() {
@@ -469,6 +554,30 @@ func (m TUIModel) visTabRow() int {
 
 func (m TUIModel) visCanvasMinY() int {
 	return m.visTabRow() + 1
+}
+
+// hitInventoryRow maps a click at (mx, my) to an inventory row, mirroring the
+// layout View() uses: the left pane's border and title occupy y 0 and 1, so the
+// list body starts at y 2 and is listH rows tall. The displayed scroll offset
+// is recomputed exactly as View() does so a scrolled list hits the right row.
+func (m TUIModel) hitInventoryRow(mx, my, leftW, bodyH int) (inventoryRow, bool) {
+	if mx <= 0 || mx >= leftW-1 {
+		return inventoryRow{}, false
+	}
+	listH := bodyH - 3
+	if listH < 1 {
+		listH = 1
+	}
+	if my < 2 || my >= 2+listH {
+		return inventoryRow{}, false
+	}
+	rows := flattenInventory(m.state.Inventory, m.collapsed)
+	offset := ensureVisible(selectedIndex(rows, m.selectedID), m.listOffset, listH)
+	clicked := offset + (my - 2)
+	if clicked < 0 || clicked >= len(rows) {
+		return inventoryRow{}, false
+	}
+	return rows[clicked], true
 }
 
 func (m TUIModel) inTopoCanvas(x, y, leftW, topoW int) bool {
@@ -526,6 +635,190 @@ func (m *TUIModel) closeConfig() {
 	m.configErr = ""
 	m.configOffset = 0
 	m.configFields = nil
+}
+
+func (m *TUIModel) openSettings() {
+	if m.settings != nil {
+		return
+	}
+	s := newSettings(m.cacheSettings)
+	m.settings = &s
+}
+
+func (m *TUIModel) closeSettings() {
+	m.settings = nil
+}
+
+func (m *TUIModel) handleSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "ctrl+c" {
+		m.quitting = true
+		return *m, tea.Quit
+	}
+	submitted, cancelled := m.settings.handleKey(msg)
+	if cancelled {
+		m.closeSettings()
+		return *m, nil
+	}
+	if submitted {
+		m.applySettings()
+	}
+	return *m, nil
+}
+
+// applySettings persists the choice and pushes it to the fetcher. A failed
+// write is logged rather than surfaced: the setting still takes effect for this
+// session, which is more useful than refusing to close the overlay.
+func (m *TUIModel) applySettings() {
+	if m.settings == nil {
+		return
+	}
+	s := m.settings.settings()
+	m.closeSettings()
+	m.cacheSettings = s
+	if err := cache.SaveSettings(s); err != nil {
+		slog.Error("could not save cache settings", "error", err)
+	}
+	m.fetcher.SetCacheSettings(s)
+}
+
+// openReports opens the Reports overlay for the selected Prism Central.
+//
+// Reporting is a Prism Central API: report_configs and report_instances live
+// only there, and a standalone Prism Element is reached over v2 and has no such
+// endpoints. So this refuses anything that is not a PC or AZ row, and says why
+// rather than opening an overlay that could only fail.
+func (m *TUIModel) openReports() tea.Cmd {
+	if m.reports != nil {
+		return nil
+	}
+
+	item, ok := m.state.Inventory.Find(m.selectedID)
+	if !ok {
+		m.reportNotice("select a Prism Central first")
+		return nil
+	}
+	if item.Kind != model.KindPC {
+		m.reportNotice("reports are a Prism Central feature; select a PC or AZ, not a cluster")
+		return nil
+	}
+	if !item.CredsOK {
+		m.reportNotice("log in to this Prism Central first (enter)")
+		return nil
+	}
+	if !item.Reachable {
+		m.reportNotice("this Prism Central is unreachable")
+		return nil
+	}
+
+	host := strings.TrimSpace(item.IP)
+	if host == "" {
+		m.reportNotice("no address known for this Prism Central")
+		return nil
+	}
+	if !m.fetcher.ReportsSupported(host) {
+		m.reportNotice("no Prism Central API client for " + host)
+		return nil
+	}
+
+	r := newReports(host, displayName(item))
+	m.reports = &r
+	return loadReportsCmd(m.fetcher, host)
+}
+
+func (m *TUIModel) closeReports() { m.reports = nil }
+
+// reportNotice puts a one-line explanation in the footer's report segment.
+// Used when Reports cannot open at all, so the refusal is visible.
+func (m *TUIModel) reportNotice(msg string) {
+	m.state.ReportState = model.ReportFailed
+	m.state.ReportMessage = msg
+}
+
+func (m *TUIModel) handleReportsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "ctrl+c" {
+		m.quitting = true
+		return *m, tea.Quit
+	}
+
+	switch m.reports.handleKey(msg) {
+	case reportsClose:
+		m.closeReports()
+		return *m, nil
+
+	case reportsReload:
+		return *m, loadReportsCmd(m.fetcher, m.reports.host)
+
+	case reportsGenerate:
+		cfg, ok := m.reports.selectedConfig()
+		if !ok {
+			return *m, nil
+		}
+		host, formats, window := m.reports.host, m.reports.formats(), m.reports.window()
+		name := strings.TrimSpace(m.reports.name)
+		if name == "" {
+			name = cfg.Name
+		}
+		m.closeReports()
+		m.fetcher.GenerateReport(host, cfg.UUID, name, formats, window.secs)
+		return *m, nil
+
+	case reportsDownload:
+		inst, ok := m.reports.selectedInstance()
+		if !ok {
+			return *m, nil
+		}
+		formats := inst.Formats
+		if len(formats) == 0 {
+			formats = []string{v3client.FormatPDF}
+		}
+		name := inst.Name
+		host := m.reports.host
+		m.closeReports()
+		m.fetcher.DownloadReport(host, inst.UUID, name, formats)
+		return *m, nil
+
+	case reportsDelete:
+		inst, ok := m.reports.selectedInstance()
+		if !ok {
+			return *m, nil
+		}
+		host := m.reports.host
+		m.reports.loading = true
+		return *m, deleteReportCmd(m.fetcher, host, inst.UUID)
+	}
+	return *m, nil
+}
+
+// loadReportsCmd fetches both lists off the UI goroutine.
+func loadReportsCmd(f *fetcher.Fetcher, host string) tea.Cmd {
+	return func() tea.Msg {
+		msg := reportsLoadedMsg{Host: host}
+		configs, err := f.ListReportConfigs(host)
+		if err != nil {
+			msg.Err = err.Error()
+			return msg
+		}
+		msg.Configs = configs
+		// A failure to list what was generated before must not hide the
+		// definitions we did get, so this error is reported but not fatal.
+		instances, err := f.ListReportInstances(host)
+		if err != nil {
+			msg.Err = err.Error()
+		}
+		msg.Instances = instances
+		return msg
+	}
+}
+
+// deleteReportCmd removes an instance then reloads, so the list cannot show a
+// report that is no longer there.
+func deleteReportCmd(f *fetcher.Fetcher, host, uuid string) tea.Cmd {
+	return func() tea.Msg {
+		if err := f.DeleteReportInstance(host, uuid); err != nil {
+			return reportsLoadedMsg{Host: host, Err: err.Error()}
+		}
+		return loadReportsCmd(f, host)()
+	}
 }
 
 func (m *TUIModel) handleReconnectKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -725,6 +1018,34 @@ func (m TUIModel) View() tea.View {
 	}
 	if m.reconnect != nil {
 		box := m.reconnect.renderWidth(w - 2)
+		bw := lipgloss.Width(box)
+		bh := lipgloss.Height(box)
+		ox := (w - bw) / 2
+		if ox < 0 {
+			ox = 0
+		}
+		oy := (bodyH - bh) / 2
+		if oy < 0 {
+			oy = 0
+		}
+		body = overlayAt(padToHeight(body, bodyH), box, ox, oy)
+	}
+	if m.settings != nil {
+		box := m.settings.renderWidth(w - 2)
+		bw := lipgloss.Width(box)
+		bh := lipgloss.Height(box)
+		ox := (w - bw) / 2
+		if ox < 0 {
+			ox = 0
+		}
+		oy := (bodyH - bh) / 2
+		if oy < 0 {
+			oy = 0
+		}
+		body = overlayAt(padToHeight(body, bodyH), box, ox, oy)
+	}
+	if m.reports != nil {
+		box := m.reports.renderWidth(w - 2)
 		bw := lipgloss.Width(box)
 		bh := lipgloss.Height(box)
 		ox := (w - bw) / 2

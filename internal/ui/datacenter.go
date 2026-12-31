@@ -12,16 +12,7 @@ func RenderDatacenter(cluster model.Cluster, active bool, zoom float64, hoveredI
 	boxGap, groupGap := zoomGaps(zoom)
 
 	if cluster.Kind == model.KindPC {
-		pes := cluster.PEs()
-		if len(pes) == 0 {
-			return joinV([]artPiece{title, textPiece(styleHelp.Render("no PE clusters"))}, false)
-		}
-		racks := make([]artPiece, 0, len(pes))
-		for _, pe := range pes {
-			racks = append(racks, renderRack("PE "+pe.Name, pe.Name, []model.Node{pe}, nil, cluster.ID, active, zoom, boxGap, hoveredID, true))
-		}
-		row := joinH(racks, groupGap)
-		return joinV([]artPiece{title, row}, false)
+		return renderPCSwitchGraph(cluster, active, zoom, hoveredID)
 	}
 
 	groups := cluster.Racks()

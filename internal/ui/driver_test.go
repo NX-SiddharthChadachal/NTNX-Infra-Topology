@@ -204,7 +204,13 @@ func TestAuditKeyboardDrive(t *testing.T) {
 		checkFrame(t, m, w, h, "initial")
 
 		rows := m.rows()
-		script := []string{"1", "2", "tab", "+", "+", "-", "0", "L", "esc", "l", "h", "r"}
+		// S opens the cache settings overlay and esc closes it again. Nothing
+		// here submits, so no test writes a settings file.
+		//
+		// R is included so the frame invariants cover the Reports path too.
+		// This model has no configured endpoint, so R only ever refuses and
+		// writes a footer message; no request is made and no file is saved.
+		script := []string{"1", "2", "tab", "+", "+", "-", "0", "L", "esc", "S", " ", "tab", "9", "esc", "R", "esc", "l", "h", "r"}
 		for i := 0; i < len(rows)+2; i++ {
 			script = append(script, "down")
 		}

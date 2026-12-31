@@ -7,6 +7,16 @@ const (
 	PathHostGet               = "/api/nutanix/v3/hosts/%s"
 	PathSubnetsList           = "/api/nutanix/v3/subnets/list"
 	PathAvailabilityZonesList = "/api/nutanix/v3/availability_zones/list"
+
+	// Reporting. These are Prism Central endpoints only; a standalone Prism
+	// Element has no reporting API, which is why the UI offers reports on
+	// PC/AZ rows alone.
+	PathReportConfigsList   = "/api/nutanix/v3/report_configs/list"
+	PathReportInstances     = "/api/nutanix/v3/report_instances"
+	PathReportInstancesList = "/api/nutanix/v3/report_instances/list"
+	PathReportInstanceGet   = "/api/nutanix/v3/report_instances/%s"
+	PathReportDownload      = "/api/nutanix/v3/reports/download/%s/%s"
+	PathTaskGet             = "/api/nutanix/v3/tasks/%s"
 )
 
 // ListRequest is the common POST body for v3 list endpoints.

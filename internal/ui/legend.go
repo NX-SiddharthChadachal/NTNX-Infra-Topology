@@ -32,6 +32,8 @@ func renderLegend() string {
 		legendRow("drag ║", "resize any pane"),
 		"",
 		styleMetrics.Render("App"),
+		legendRow("S", "cache settings"),
+		legendRow("R", "reports (PC/AZ only)"),
 		legendRow("esc", "close overlay / Config / legend"),
 		legendRow("r", "refresh"),
 		legendRow("q", "quit"),

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/nutanix/ntnx-topo/internal/cache"
 	"github.com/nutanix/ntnx-topo/internal/config"
 	"github.com/nutanix/ntnx-topo/internal/fetcher"
 	"github.com/nutanix/ntnx-topo/internal/model"
@@ -42,8 +43,19 @@ func NewRoot(cfg *config.Config) RootModel {
 func (r *RootModel) startDash() {
 	updateCh := make(chan model.StateSnapshot, 1)
 	f := fetcher.New(r.cfg, updateCh)
+
+	// A missing settings file is not a problem: the defaults leave the cache
+	// off, which is the behaviour the dashboard has always had.
+	set, err := cache.LoadSettings()
+	if err != nil {
+		slog.Debug("cache settings unreadable, using the defaults", "error", err)
+		set = cache.DefaultSettings()
+	}
+	f.SetCacheSettings(set)
+
 	go f.Start(r.ctx)
 	m := NewTUIModel(f)
+	m.cacheSettings = set
 	m.width = r.width
 	m.height = r.height
 	r.dash = &m

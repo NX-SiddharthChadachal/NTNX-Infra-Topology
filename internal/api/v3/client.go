@@ -1,7 +1,9 @@
 package v3
 
 import (
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -358,6 +360,83 @@ func ClusterFields(e V3ClusterEntity) []model.ConfigField {
 	add("extId", e.Metadata.UUID)
 	add("state", e.Status.State)
 	add("external IP", resourceString(e.Status.Resources, "external_ip"))
+	return out
+}
+
+// v3ClusterResources is a typed view of the parts of status.resources (or, as
+// a fallback, spec.resources) that the Config pane surfaces. The entity keeps
+// resources as an untyped map elsewhere, so ClusterExtraFields re-marshals the
+// map and decodes it into this struct rather than disturbing those callers.
+type v3ClusterResources struct {
+	Config struct {
+		EnabledFeatureList []string `json:"enabled_feature_list"`
+		RedundancyFactor   int      `json:"redundancy_factor"`
+		EncryptionStatus   string   `json:"encryption_status"`
+		Timezone           string   `json:"timezone"`
+		SoftwareMap        map[string]struct {
+			Version string `json:"version"`
+			Status  string `json:"status"`
+		} `json:"software_map"`
+	} `json:"config"`
+	Network struct {
+		NTPServers  []string `json:"ntp_server_ip_list"`
+		NameServers []string `json:"name_server_ip_list"`
+		SMTPServer  struct {
+			EmailAddress string `json:"email_address"`
+			Type         string `json:"type"`
+			Server       struct {
+				Address struct {
+					IP   string `json:"ip"`
+					FQDN string `json:"fqdn"`
+				} `json:"address"`
+			} `json:"server"`
+		} `json:"smtp_server"`
+	} `json:"network"`
+}
+
+// ClusterExtraFields pulls the extra cluster attributes the Config pane shows
+// for both PC and PE: enabled features, redundancy factor, encryption, NCC
+// version, NTP, SMTP, DNS and timezone. Blank values are skipped. There is no
+// cluster-level DHCP in the v3 schema, so none is emitted.
+func ClusterExtraFields(e V3ClusterEntity) []model.ConfigField {
+	raw := e.Status.Resources
+	if len(raw) == 0 {
+		raw = e.Spec.Resources
+	}
+	var res v3ClusterResources
+	if b, err := json.Marshal(raw); err == nil {
+		_ = json.Unmarshal(b, &res)
+	}
+
+	out := []model.ConfigField{}
+	add := func(k, v string) {
+		if strings.TrimSpace(v) == "" {
+			return
+		}
+		out = append(out, model.ConfigField{Key: k, Value: v})
+	}
+
+	add("enabled features", strings.Join(res.Config.EnabledFeatureList, ", "))
+	if res.Config.RedundancyFactor > 0 {
+		add("redundancy factor", strconv.Itoa(res.Config.RedundancyFactor))
+	}
+	add("encryption", res.Config.EncryptionStatus)
+	if ncc, ok := res.Config.SoftwareMap["NCC"]; ok {
+		add("ncc version", ncc.Version)
+	}
+	add("ntp", strings.Join(res.Network.NTPServers, ", "))
+
+	smtpHost := res.Network.SMTPServer.Server.Address.IP
+	if smtpHost == "" {
+		smtpHost = res.Network.SMTPServer.Server.Address.FQDN
+	}
+	if smtpHost != "" && res.Network.SMTPServer.Type != "" {
+		smtpHost = fmt.Sprintf("%s (%s)", smtpHost, res.Network.SMTPServer.Type)
+	}
+	add("smtp", smtpHost)
+
+	add("dns", strings.Join(res.Network.NameServers, ", "))
+	add("timezone", res.Config.Timezone)
 	return out
 }
 

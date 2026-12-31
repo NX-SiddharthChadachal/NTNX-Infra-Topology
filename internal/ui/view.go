@@ -195,6 +195,8 @@ func renderFooter(state model.StateSnapshot, termWidth int, insecureTLS bool) st
 	if insecureTLS {
 		metrics += styleRed.Render("  │  TLS: unverified")
 	}
+	metrics += renderCacheStatus(state)
+	metrics += renderReportStatus(state, termWidth)
 
 	var parts []string
 	parts = append(parts, metrics)
@@ -207,9 +209,54 @@ func renderFooter(state model.StateSnapshot, termWidth int, insecureTLS bool) st
 		parts = append(parts, styleRed.Render(fmt.Sprintf("  ⚠ %s", lastErr)))
 	}
 
-	help := styleHelp.Render("  ↑↓ select  •  click node Config  •  empty click close  •  L commands  •  r  •  q")
+	help := styleHelp.Render("  ↑↓ select  •  click node Config  •  L commands  •  S settings  •  R reports  •  r refresh  •  q quit")
 	parts = append(parts, help)
 	return lipgloss.JoinVertical(lipgloss.Left, parts...)
+}
+
+// renderCacheStatus is the footer's cache segment: empty while the cache is
+// off, so a disabled cache leaves the footer exactly as it was.
+func renderCacheStatus(state model.StateSnapshot) string {
+	switch state.CacheState {
+	case model.CacheUpdating:
+		return styleBlue.Render("  │  updating the cache")
+	case model.CacheFresh:
+		label := "cached info"
+		if !state.CacheUpdatedAt.IsZero() {
+			label += " · " + state.CacheUpdatedAt.Format("15:04:05")
+		}
+		return stylePurple.Render("  │  " + label)
+	}
+	return ""
+}
+
+// renderReportStatus is the footer's report segment: empty when nothing has
+// been asked for, so a user who never opens Reports sees no change.
+func renderReportStatus(state model.StateSnapshot, termWidth int) string {
+	// Keep the segment to a slice of the line so a long path or API error
+	// cannot push the rest of the metrics off screen.
+	budget := termWidth / 3
+	if budget < 16 {
+		budget = 16
+	}
+
+	switch state.ReportState {
+	case model.ReportWorking:
+		label := state.ReportMessage
+		if label == "" {
+			label = "working on the report"
+		}
+		return styleBlue.Render("  │  " + truncCells(label, budget))
+	case model.ReportSaved:
+		return styleGreen.Render("  │  report saved · " + reportFileHint(state.ReportMessage, budget))
+	case model.ReportFailed:
+		label := state.ReportMessage
+		if label == "" {
+			label = "report failed"
+		}
+		return styleRed.Render("  │  " + truncCells(label, budget))
+	}
+	return ""
 }
 
 func renderConnectorDown(n int, termWidth int) string {

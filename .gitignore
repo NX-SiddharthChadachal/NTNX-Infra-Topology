@@ -1,6 +1,24 @@
 ntnx-topo
 ntnx-topo.log
+/nutanix-oneview*
 *.exe
+
+# Application logs and report API request payloads. Never credentials.
+/logs/
+
+# Local cache: settings.json plus the date-named payload files.
+# Infrastructure inventory, never credentials — see docs/SECURITY_REVIEW.md finding 11.
+# Anchored: an unanchored cache/ would also match the internal/cache source package.
+/cache/
+
+# Downloaded reports. Same reasoning and the same anchoring trap as /cache/.
+/reports/
+/reports_config.json
+
+# Plaintext credentials at rest — SECURITY_REVIEW.md finding 3.
+/config.yaml
+*.local.yaml
+.DS_Store
 /docs/AI_HANDOFF.md
 /docs/CODEMAP.md
 /docs/DECISIONS.md

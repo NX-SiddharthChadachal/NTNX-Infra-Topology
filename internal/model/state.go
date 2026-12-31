@@ -5,6 +5,34 @@ import (
 	"time"
 )
 
+// CacheState is what the footer says about the local cache.
+type CacheState int
+
+const (
+	// CacheOff is the cache being disabled: the footer says nothing at all.
+	CacheOff CacheState = iota
+	// CacheUpdating is a reconcile in flight, so the on-disk copy is behind
+	// what is on screen.
+	CacheUpdating
+	// CacheFresh is the on-disk copy matching what is on screen.
+	CacheFresh
+)
+
+// ReportState is what the footer says about a report generation or download.
+type ReportState int
+
+const (
+	// ReportIdle is nothing in flight: the footer says nothing at all.
+	ReportIdle ReportState = iota
+	// ReportWorking is a generation or download in progress.
+	ReportWorking
+	// ReportSaved is a report written to disk; the message holds the path.
+	ReportSaved
+	// ReportFailed is a generation or download that did not finish; the
+	// message holds the reason.
+	ReportFailed
+)
+
 // StateSnapshot is a plain value type that can be freely copied.
 // It is sent over channels from the fetcher to the UI.
 // Selection lives in the TUI model so a poll does not reset the cursor.
@@ -17,6 +45,17 @@ type StateSnapshot struct {
 	LastLatency time.Duration
 	Errors      []string
 	ActiveFetch bool
+
+	// CacheState and CacheUpdatedAt drive the footer's cache segment.
+	// CacheUpdatedAt is the payload's UpdatedAt, which moves only when a
+	// content section actually changed, not the time of the last fetch.
+	CacheState     CacheState
+	CacheUpdatedAt time.Time
+
+	// ReportState and ReportMessage drive the footer's report segment.
+	// ReportMessage is the saved path on success and the reason on failure.
+	ReportState   ReportState
+	ReportMessage string
 }
 
 func NewStateSnapshot() StateSnapshot {
@@ -97,4 +136,30 @@ func (s *AppState) SetActiveFetch(v bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.snap.ActiveFetch = v
+}
+
+// SetCacheStatus records what the footer should say about the cache.
+// updatedAt is ignored for CacheOff, which has no timestamp to show.
+func (s *AppState) SetCacheStatus(state CacheState, updatedAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snap.CacheState = state
+	if state == CacheOff {
+		s.snap.CacheUpdatedAt = time.Time{}
+		return
+	}
+	s.snap.CacheUpdatedAt = updatedAt
+}
+
+// SetReportStatus records what the footer should say about reporting.
+// message is the saved path for ReportSaved and the reason for ReportFailed.
+func (s *AppState) SetReportStatus(state ReportState, message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snap.ReportState = state
+	if state == ReportIdle {
+		s.snap.ReportMessage = ""
+		return
+	}
+	s.snap.ReportMessage = message
 }

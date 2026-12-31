@@ -14,11 +14,15 @@ var (
 	colorWhite  = lipgloss.Color("#FAFAFA")
 	colorDim    = lipgloss.Color("#626262")
 	colorCyan   = lipgloss.Color("#00CED1")
+	colorPurple = lipgloss.Color("#AF87FF")
+	colorBlue   = lipgloss.Color("#5F87FF")
 
 	styleGreen  = lipgloss.NewStyle().Foreground(colorGreen).Bold(true)
 	styleYellow = lipgloss.NewStyle().Foreground(colorYellow).Bold(true)
 	styleRed    = lipgloss.NewStyle().Foreground(colorRed).Bold(true)
 	styleGray   = lipgloss.NewStyle().Foreground(colorGray)
+	stylePurple = lipgloss.NewStyle().Foreground(colorPurple).Bold(true)
+	styleBlue   = lipgloss.NewStyle().Foreground(colorBlue).Bold(true)
 
 	styleTitle = lipgloss.NewStyle().
 			Bold(true).

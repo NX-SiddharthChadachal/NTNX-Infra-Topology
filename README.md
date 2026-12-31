@@ -1,4 +1,4 @@
-# ntnx-topo — Nutanix Cluster Topology TUI
+# Nutanix OneView — Cluster Topology TUI
 
 A terminal dashboard that polls Nutanix APIs (v4.2, with v3/v2 fallback) and
 renders inventory, topology, and an optional Config pane.
@@ -45,7 +45,7 @@ and Windows step by step. This README is the reference.
 
 ```bash
 cd ~/Documents/ntnx-topo
-go build -o ntnx-topo ./cmd/app/
+go build -o nutanix-oneview ./cmd/app/
 ```
 
 ## Configuration
@@ -62,8 +62,9 @@ PCs to add and collects IP / username / password for each (session only).
 ### config.yaml
 
 Entirely optional — the wizard covers everything. Note that `password:` here is
-plain text and `.gitignore` does not yet cover this file, so prefer the wizard
-for real credentials. Nothing you type in the app is ever written back to it.
+plain text, so prefer the wizard for real credentials; `.gitignore` covers the file
+but nothing checks its permissions. Nothing you type in the app is ever written back
+to it, and the cache settings deliberately live in `cache/settings.json` instead.
 
 ```yaml
 prism_central_ip: "10.0.0.1"
@@ -94,7 +95,7 @@ insecure: true
 ### CLI Flags
 
 ```bash
-./ntnx-topo --pc-ip 10.0.0.1 --pe-ip 10.0.0.2 --config ./my-config.yaml
+./nutanix-oneview --pc-ip 10.0.0.1 --pe-ip 10.0.0.2 --config ./my-config.yaml
 ```
 
 ### TLS verification
@@ -105,12 +106,34 @@ shows a red `TLS: unverified` and credentials travel over a connection nobody va
 untrusted network prefer:
 
 ```bash
-./ntnx-topo --verify-tls
+./nutanix-oneview --verify-tls
 ```
 
 That only works where the Prism certificate chains to a CA your system already trusts. There is no
 `--ca-cert` option yet, so a self-signed Prism certificate cannot be verified — see
 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) finding 2.
+
+### Local cache
+
+Off by default. Press `S` for the cache settings overlay: a *use cached data* checkbox and, only
+while that is on, a refresh interval in seconds, valid `60 <= n < 86400` (default 300). `space`
+toggles the checkbox, `enter` saves, `esc` cancels. There is no flag and no env var — the choice is
+persisted to `cache/settings.json` and reloaded at startup.
+
+While it is on, the interval replaces `poll_interval` and each day gets its own
+`cache/YYYY-MM-DD.json` under `cache/` in the working directory, the same convention as
+`logs/`. Directory `0700`, files `0600`, written temp-file-plus-rename; files older than 30
+days are pruned. The payload holds the inventory, the per-cluster topologies, the Config rows for
+PCs, clusters and physical switches, and the hosts the file covers — infrastructure inventory,
+**never credentials** (see [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) finding 11).
+
+**The API always runs first, including at startup.** The cache is reconciled only after the fresh
+data has been published, so a newly configured Prism Central is still discovered normally. When the
+fetch matches the file, the footer shows a purple `cached info · 15:04:05` and no further API calls
+are made until the interval elapses — that is where the load reduction comes from. When it differs,
+the fresh data is on screen immediately, the footer shows a blue `updating the cache`, and the
+changed sections are written in the background. With the cache off, nothing is written, no directory
+is created, and the footer is unchanged.
 
 ### Availability zones need their own login
 
@@ -123,7 +146,7 @@ never written to `config.yaml`.
 ## Usage
 
 ```bash
-./ntnx-topo
+./nutanix-oneview
 ```
 
 ### Keyboard Controls
@@ -140,7 +163,9 @@ never written to `config.yaml`.
 | `0`        | Reset zoom and pan             |
 | `shift`+arrows | Pan the Topology canvas    |
 | `L`        | Toggle commands legend         |
-| `esc`      | Close login overlay / Config / legend |
+| `S`        | Cache settings overlay (space toggles, enter saves, esc cancels) |
+| `R`        | Reports overlay — **Prism Central / AZ rows only** |
+| `esc`      | Close reports / settings / login overlay / Config / legend |
 | `r`        | Manual refresh                 |
 | `q`        | Quit                           |
 
@@ -148,6 +173,28 @@ Drag either wide cyan `║ ↕ ║` bar to resize (Inventory/Topology, or Topolo
 On the Topology canvas: scroll wheel zooms; click a node to open Config; click
 empty canvas to close Config; click-drag (more than ~2 cells) pans. The wheel
 scrolls the Config pane when the pointer is over it.
+
+## Reports
+
+`R` on a Prism Central or availability zone row opens the Reports overlay. Prism Element rows are
+refused: `report_configs` and `report_instances` are Prism Central entities, and a PE is reached
+over v2 here and has no reporting API. An AZ must be logged in first.
+
+- **Definitions** tab: the report configs on that PC, with Prism's own marked `built-in`.
+  `f` cycles PDF/CSV, `←`/`→` cycles the data window (last 24 hours / 7 days / 30 days),
+  `enter` generates.
+- **Generated** tab (`tab`): reports already generated there. `enter` re-downloads, `x` deletes,
+  `r` reloads.
+- Generation runs in the background. The footer shows `working on the report` (blue) with Prism's
+  progress, then `report saved · <path>` (green) or the reason (red).
+- Files land in `reports/` as `<report-name>-<date>-<time>.pdf|csv`, directory `0700`, files
+  `0600`, gitignored.
+
+**This is the only write the tool makes.** Everything else is a GET or a `/list` POST.
+`POST /report_instances` creates an object on the cluster, so it needs a Prism account with report
+permissions; a read-only account will be refused for this action alone. Creating report
+definitions, scheduling and email are not implemented — see
+[docs/REPORTING.md](docs/REPORTING.md).
 
 ## Inventory discovery
 
@@ -184,7 +231,12 @@ internal/
     v3/                      PC v3 REST + availability zones
     v4/                      Nutanix Go SDK v4.2 wrapper
     prism/                   Domain-manager registrations + products
-  fetcher/fetcher.go         Inventory poll, selected topology, host logins
+  cache/
+    settings.go              Settings{Enabled, IntervalSeconds}, BaseDir, 0700/0600 atomic writes
+    cache.go                 Payload, date-named Path, Load/Save, Reconcile, Prune
+  fetcher/
+    fetcher.go               Inventory poll, selected topology, host logins, cache settings
+    cache.go                 Post-publish reconcile; cached PC/PE/switch Config rows
   ui/
     styles.go                Lipgloss styles
     root.go                  Wizard gate -> dashboard (single program)
@@ -199,6 +251,7 @@ internal/
     hits.go                  Topology click/hover rects
     config.go                Config pane KV list
     reconnect.go             Session-only login overlay
+    settings.go              S-key cache settings overlay
     legend.go                L-key command overlay
 ```
 
@@ -207,10 +260,18 @@ Deeper detail lives in [ARCHITECTURE.md](ARCHITECTURE.md) and
 
 ## Logging
 
-API errors and debug info are written to `ntnx-topo.log` in the working
-directory, keeping the terminal output clean for the TUI. `slog`, the SDK's
-logrus instance and `os.Stderr` are all redirected there. There is no rotation,
-so delete it occasionally.
+Everything is written to `logs/` in the working directory, keeping the terminal
+clean for the TUI. `slog`, logrus and `os.Stderr` (which carries the SDK's
+output) are all redirected there.
+
+| File | Contents |
+|---|---|
+| `YYYY-MM-DD-HHMMSS-NTNX-OneView.log` | DEBUG, INFO, WARN and ERROR |
+| `YYYY-MM-DD-HHMMSS-NTNX-OneView.ERR` | A copy of the errors; created on the first one |
+
+A new file starts each day and whenever one reaches 20 MB. Restarting continues
+the day's latest file. Files are gzipped once their day has been over for 2 full
+days, and deleted after 30 days. Other files in `logs/` are never touched.
 
 ## Documentation
 
@@ -220,6 +281,8 @@ so delete it occasionally.
 | This README | Reference: configuration, keys, discovery |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How it is built and why |
 | [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md) | Audit findings and their status |
+| [docs/REPORTING.md](docs/REPORTING.md) | The v3 reports API: what shipped, what is deferred |
+| [docs/FEATURES.md](docs/FEATURES.md) | What shipped and when, in plain language |
 | [docs/CODEMAP.md](docs/CODEMAP.md) | One line per file |
 | [docs/TODO.md](docs/TODO.md) | Known bugs and next steps |
 

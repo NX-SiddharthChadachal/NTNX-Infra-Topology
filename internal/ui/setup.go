@@ -157,7 +157,7 @@ func (m setupModel) inputWidth() int {
 }
 
 func (m setupModel) View() tea.View {
-	title := styleTitle.Render("  ntnx-topo setup  ")
+	title := styleTitle.Render("  Nutanix OneView setup  ")
 	prompt := ""
 	value := m.activeValue()
 	display := value
