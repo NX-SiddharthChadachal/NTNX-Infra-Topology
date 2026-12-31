@@ -286,6 +286,3 @@ days, and deleted after 30 days. Other files in `logs/` are never touched.
 | [docs/CODEMAP.md](docs/CODEMAP.md) | One line per file |
 | [docs/TODO.md](docs/TODO.md) | Known bugs and next steps |
 
-## License
-
-Internal tool — Nutanix proprietary.
